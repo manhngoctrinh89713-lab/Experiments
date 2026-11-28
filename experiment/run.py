@@ -28,9 +28,9 @@ ALPHA = 0.01
 PROTOCOL = 1
 TEST_SKILLS = 15
 QUESTIONS_PER_SKILL = 20
-PROFILE_QUESTIONS_PER_SKILL = 5
-HEAD_COUNTS = (50, 100, 150)
 DEEPSEEK_JUDGE = "deepseek-flash"
+DEFAULT_MODEL = "Qwen/Qwen3-8B-Base"
+DEFAULT_HEAD_CONFIG = ROOT / "configs" / "seka" / "Qwen3-8B-Base.json"
 
 
 def read_json(path):
@@ -72,35 +72,26 @@ def digest(value):
     return hashlib.sha256(data).hexdigest()
 
 
-def split_questions(rows, seed):
-    """Hold out entire skills and split the remaining questions within each skill."""
+def select_questions(rows, seed):
+    """Use all questions from the same seeded selection of 15 skills."""
     rng = random.Random(seed)
     by_skill = defaultdict(list)
     for row in sorted(rows, key=lambda row: row["instance_id"]):
         (skill_id,) = row["skill_annotations"]
         by_skill[skill_id].append(row)
-    if len(by_skill) <= TEST_SKILLS or any(len(bucket) != QUESTIONS_PER_SKILL for bucket in by_skill.values()):
-        raise ValueError(f"Need more than {TEST_SKILLS} skills with exactly {QUESTIONS_PER_SKILL} questions each.")
+    if len(by_skill) < TEST_SKILLS or any(len(bucket) != QUESTIONS_PER_SKILL for bucket in by_skill.values()):
+        raise ValueError(f"Need at least {TEST_SKILLS} skills with exactly {QUESTIONS_PER_SKILL} questions each.")
     if len({row["instance_id"] for row in rows}) != len(rows):
         raise ValueError("Duplicate question IDs in the benchmark.")
     skill_ids = sorted(by_skill)
-    test_skills = set(rng.sample(skill_ids, TEST_SKILLS))
-    test, profile, validation = [], [], []
-    for skill_id in skill_ids:
-        bucket = by_skill[skill_id]
-        if skill_id in test_skills:
-            test.extend(bucket)
-        else:
-            rng.shuffle(bucket)
-            profile.extend(bucket[:PROFILE_QUESTIONS_PER_SKILL])
-            validation.extend(bucket[PROFILE_QUESTIONS_PER_SKILL:])
-    return {"test": test, "profile": profile, "validation": validation}
+    test_skills = sorted(rng.sample(skill_ids, TEST_SKILLS))
+    return [row for skill_id in test_skills for row in by_skill[skill_id]]
 
 
 def load_inputs(args):
     data = args.sr_agents / "data" / "bench"
-    questions = read_json(data / "instances" / "medcalcbench.json")
-    splits = split_questions(questions, args.seed)
+    rows = read_json(data / "instances" / "medcalcbench.json")
+    questions = select_questions(rows, args.seed)
     skill_ids = {row["skill_annotations"][0] for row in questions}
 
     corpus = data / "corpus" / "corpus.json"
@@ -113,7 +104,7 @@ def load_inputs(args):
     missing = skill_ids - skills.keys()
     if missing or any(not skill["content"].strip() for skill in skills.values()):
         raise ValueError(f"Missing or empty MedCalc gold skill text. Missing IDs: {sorted(missing)}")
-    return splits, skills
+    return questions, skills
 
 
 def api_endpoint(model_id):
@@ -251,7 +242,7 @@ def load_variants(out, skills):
     return variants
 
 
-def answer(local, grader, row, variants, condition, heads, args, *, temperature=None):
+def answer(local, grader, row, variants, condition, heads, args):
     from sragents.prompts import build_prompt
 
     (skill_id,) = row["skill_annotations"]
@@ -263,75 +254,30 @@ def answer(local, grader, row, variants, condition, heads, args, *, temperature=
     start = time.perf_counter()
     output, boosted, generated = local(messages, args.max_new_tokens, skill_text=skill,
                                        spans=spans if condition == "pasta" else (), heads=heads, alpha=args.alpha,
-                                       temperature=args.temperature if temperature is None else temperature, seed=seed)
+                                       temperature=args.temperature, seed=seed)
     return {"instance_id": row["instance_id"], "skill_id": skill_id, "condition": condition,
             "output": output, "boosted_tokens": boosted, "generated_tokens": generated,
             "hit_token_limit": generated == args.max_new_tokens,
             "seconds": time.perf_counter() - start, **grader(output, row)}
 
 
-def select_heads(args, local, grader, variants, profile, validation):
-    """PASTA task-specific profiling (paper Sections 3.2, 4, and 5.3)."""
-    config = local.model.config
-    folder = args.out / "evaluation"
-    path = folder / "calibration.json"
-    if path.exists():
-        return {int(layer): heads for layer, heads in read_json(path)["heads"].items()}
-
-    if not any(variants[row["skill_annotations"][0]][2] for row in profile):
-        raise ValueError("The profiling skills have no 0/10 body items to steer.")
-
-    def score(rows, heads):
-        correct = 0
-        for row in rows:
-            spans = variants[row["skill_annotations"][0]][2]
-            if spans:
-                result = answer(local, grader, row, variants, "pasta", heads, args, temperature=0.0)
-            else:
-                # With no target spans, every candidate gives the same greedy prediction.
-                neutral = folder / "calibration" / "unsteered" / f"{row['instance_id']}.json"
-                if not neutral.exists():
-                    save_json(neutral, answer(local, grader, row, variants, "pasta", {}, args, temperature=0.0))
-                result = read_json(neutral)
-            correct += result["correct"]
-        return correct
-
-    ranking = []
-    for layer in range(config.num_hidden_layers):
-        for head in range(config.num_attention_heads):
-            checkpoint = folder / "calibration" / "profile" / f"{layer:02d}-{head:02d}.json"
-            if not checkpoint.exists():
-                correct = score(profile, {layer: [head]})
-                save_json(checkpoint, {"layer": layer, "head": head, "correct": correct})
-                print(f"Profile layer {layer} head {head}: {correct}/{len(profile)}", flush=True)
-            ranking.append(read_json(checkpoint))
-    ranking.sort(key=lambda row: (-row["correct"], row["layer"], row["head"]))
-
-    candidates = []
-    for count in sorted({min(count, len(ranking)) for count in HEAD_COUNTS}):
-        heads = defaultdict(list)
-        for row in ranking[:count]:
-            heads[row["layer"]].append(row["head"])
-        checkpoint = folder / "calibration" / "validation" / f"top-{count}.json"
-        if not checkpoint.exists():
-            correct = score(validation, heads)
-            save_json(checkpoint, {"k": count, "correct": correct})
-            print(f"Validation top-{count}: {correct}/{len(validation)}", flush=True)
-        candidates.append((read_json(checkpoint), dict(heads)))
-    best, heads = max(candidates, key=lambda entry: (entry[0]["correct"], -entry[0]["k"]))
-    save_json(path, {
-        "method": "pasta-task-specific-top-k", "alpha": args.alpha, "k": best["k"], "heads": heads,
-        "profile_ids": [row["instance_id"] for row in profile],
-        "validation_ids": [row["instance_id"] for row in validation],
-        "ranking": ranking, "validation_scores": [result for result, _ in candidates],
-    })
+def load_head_config(path):
+    value = read_json(path)
+    if not isinstance(value, dict) or not value:
+        raise ValueError(f"Expected a nonempty PASTA layer-to-head map in {path}.")
+    heads = {}
+    for key, indices in value.items():
+        layer = int(key)
+        if (layer < 0 or layer in heads or not isinstance(indices, list) or not indices or
+                any(type(head) is not int or head < 0 for head in indices) or len(set(indices)) != len(indices)):
+            raise ValueError(f"Invalid PASTA head map at layer {key} in {path}.")
+        heads[layer] = indices
     return heads
 
 
-def evaluate(args, splits, skills, local_factory):
+def evaluate(args, questions, skills, heads, local_factory):
     from sragents.evaluate.datasets.medcalcbench import evaluate as grader
 
-    questions = splits["test"]
     variants = load_variants(args.out, skills)
     if not any(variants[row["skill_annotations"][0]][2] for row in questions):
         raise ValueError("The test skills have no 0/10 body items to steer.")
@@ -339,11 +285,13 @@ def evaluate(args, splits, skills, local_factory):
     settings = {"protocol": PROTOCOL, "model": args.model, "revision": args.revision, "dtype": args.dtype,
                 "device": args.device, "max_new_tokens": args.max_new_tokens, "alpha": args.alpha,
                 "temperature": args.temperature,
-                "seed": args.seed, "head_selection": "pasta-task-specific-top-k", "head_counts": list(HEAD_COUNTS),
-                "variants_sha256": digest(variants), "splits_sha256": digest(splits)}
-    bind_file(out / "settings.json", settings)
+                "seed": args.seed, "heads_sha256": digest(heads),
+                "variants_sha256": digest(variants), "questions_sha256": digest(questions)}
     local = local_factory()
-    heads = select_heads(args, local, grader, variants, splits["profile"], splits["validation"])
+    config = local.model.config
+    if max(heads) >= config.num_hidden_layers or max(map(max, heads.values())) >= config.num_attention_heads:
+        raise ValueError(f"PASTA head map does not fit the attention dimensions of {args.model}.")
+    bind_file(out / "settings.json", settings)
     save_json(out / "heads.json", heads)
 
     by_condition = {condition: [] for condition in CONDITIONS}
@@ -371,9 +319,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("stage", choices=("plan", "drafts", "judge", "evaluate", "all"))
     parser.add_argument("--sr-agents", type=Path, default=ROOT / "SR-Agents")
-    parser.add_argument("--out", type=Path, default=ROOT / "runs" / "medcalc-15x20")
+    parser.add_argument("--out", type=Path, default=ROOT / "runs" / "medcalc-15x20-seka")
     parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--model", default="Qwen/Qwen3-8B")
+    parser.add_argument("--model", default=DEFAULT_MODEL)
     parser.add_argument("--revision", default="main")
     parser.add_argument("--device", choices=("cuda", "cpu"), default="cuda")
     parser.add_argument("--dtype", choices=("bfloat16", "float16", "float32"), default="bfloat16")
@@ -383,8 +331,10 @@ def main():
     parser.add_argument("--judge-tokens", type=int, default=1024)
     parser.add_argument("--judge-batch", type=int, default=16)
     parser.add_argument("--max-new-tokens", type=int, default=512)
-    parser.add_argument("--temperature", type=float, default=0.0, help="Test decoding temperature; profiling uses greedy decoding")
+    parser.add_argument("--temperature", type=float, default=0.0, help="Test decoding temperature")
     parser.add_argument("--alpha", type=float, default=ALPHA)
+    parser.add_argument("--head-config", type=Path, default=DEFAULT_HEAD_CONFIG,
+                        help="Fixed PASTA layer-to-head map (default: SEKA's Qwen3-8B-Base map)")
     args = parser.parse_args()
     if not (0 < args.alpha < 1) or min(args.draft_tokens, args.judge_tokens, args.judge_batch,
                                         args.max_new_tokens) < 1:
@@ -392,17 +342,12 @@ def main():
     if not 0 <= args.temperature <= 2:
         parser.error("Temperature must be between 0 and 2.")
     sys.path.insert(0, str(args.sr_agents.resolve() / "src"))
-    splits, skills = load_inputs(args)
-    selection = {"seed": args.seed, "conditions": list(CONDITIONS), "splits": {
-        name: {
-            "instance_ids": [row["instance_id"] for row in rows],
-            "skill_ids": sorted({row["skill_annotations"][0] for row in rows}),
-        }
-        for name, rows in splits.items()
-    }}
-    for name, rows in splits.items():
-        print(f"{name}: {len(rows)} questions across {len(selection['splits'][name]['skill_ids'])} skills")
-    print(f"{len(splits['test']) * len(CONDITIONS)} formal evaluation generations")
+    questions, skills = load_inputs(args)
+    heads = load_head_config(args.head_config)
+    selection = {"seed": args.seed, "conditions": list(CONDITIONS),
+                 "instance_ids": [row["instance_id"] for row in questions], "skill_ids": sorted(skills)}
+    print(f"{len(questions)} questions, {len(skills)} skills, {len(questions) * len(CONDITIONS)} evaluation generations")
+    print(f"{args.model}: {sum(map(len, heads.values()))} fixed PASTA heads from {args.head_config.name}")
 
     local = None
 
@@ -423,7 +368,7 @@ def main():
             if args.stage in {"all", "judge"}:
                 judge_drafts(args, skills, load_local)
             if args.stage in {"all", "evaluate"}:
-                evaluate(args, splits, skills, load_local)
+                evaluate(args, questions, skills, heads, load_local)
     except FileExistsError as exc:
         if exc.filename and Path(exc.filename) == args.out / ".run.lock":
             parser.error(f"Run directory is locked: {args.out}. The lock file contains the owning PID.")

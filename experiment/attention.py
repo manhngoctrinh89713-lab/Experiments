@@ -62,6 +62,14 @@ class LocalModel:
             raise ValueError("This attention integration supports Llama and Qwen3 text models.")
         if not self.tokenizer.is_fast:
             raise ValueError("PASTA requires a fast tokenizer for character offsets.")
+        # The Qwen3 Base generation config stops at end-of-text, while its
+        # chat template terminates each turn with <|im_end|>.
+        if self.model.config.model_type == "qwen3" and "<|im_end|>" in self.tokenizer.all_special_tokens:
+            turn_end = self.tokenizer.convert_tokens_to_ids("<|im_end|>")
+            eos_ids = self.model.generation_config.eos_token_id
+            if not isinstance(eos_ids, list):
+                eos_ids = [] if eos_ids is None else [eos_ids]
+            self.model.generation_config.eos_token_id = list(dict.fromkeys([*eos_ids, turn_end]))
         self.device = device
 
     def __call__(self, messages, max_tokens, *, skill_text=None, spans=(), heads=None,

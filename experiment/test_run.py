@@ -1,4 +1,4 @@
-"""Check the skill holdout and the task-specific PASTA selection."""
+"""Check the fixed test sample, PASTA head map, and judge API routing."""
 
 from collections import Counter
 import os
@@ -28,56 +28,30 @@ class JudgeApiTests(unittest.TestCase):
             )
 
 
-class CalibrationTests(unittest.TestCase):
-    def test_entire_skills_are_held_out(self):
+class EvaluationInputTests(unittest.TestCase):
+    def test_selects_complete_skills_independently_of_input_order(self):
         rows = [
             {"instance_id": f"{skill}-{question}", "skill_annotations": [skill]}
             for skill in range(55)
             for question in range(20)
         ]
-        splits = run.split_questions(rows, 42)
-        self.assertEqual(splits, run.split_questions(list(reversed(rows)), 42))
-        counts = {
-            name: Counter(row["skill_annotations"][0] for row in subset)
-            for name, subset in splits.items()
-        }
-        self.assertEqual(list(counts["test"].values()), [20] * 15)
-        self.assertEqual(list(counts["profile"].values()), [5] * 40)
-        self.assertEqual(list(counts["validation"].values()), [15] * 40)
-        self.assertEqual(counts["profile"].keys(), counts["validation"].keys())
-        self.assertFalse(counts["test"].keys() & counts["profile"].keys())
-        selected = [row["instance_id"] for subset in splits.values() for row in subset]
-        self.assertCountEqual(selected, [row["instance_id"] for row in rows])
+        selected = run.select_questions(rows, 42)
+        self.assertEqual(selected, run.select_questions(list(reversed(rows)), 42))
+        counts = Counter(row["skill_annotations"][0] for row in selected)
+        self.assertEqual(list(counts.values()), [20] * 15)
 
-    def test_profiles_individual_heads_then_chooses_k_on_validation(self):
-        profile = [{"instance_id": "p", "skill_annotations": ["skill"]}]
-        validation = [{"instance_id": "v", "skill_annotations": ["skill"]}]
-        variants = {"skill": ("original", "focus", [(0, 2)])}
-        config = SimpleNamespace(num_hidden_layers=2, num_attention_heads=2)
-        local = SimpleNamespace(model=SimpleNamespace(config=config))
-        calls = []
+    def test_loads_the_published_head_map(self):
+        heads = run.load_head_config(run.DEFAULT_HEAD_CONFIG)
+        self.assertEqual(set(heads), set(range(36)))
+        self.assertEqual(sum(map(len, heads.values())), 500)
+        self.assertTrue(all(0 <= head < 32 for indices in heads.values() for head in indices))
 
-        def answer(_local, _grader, row, _variants, condition, heads, _args, *, temperature):
-            self.assertEqual((condition, temperature), ("pasta", 0.0))
-            head_set = {(layer, head) for layer, indices in heads.items() for head in indices}
-            calls.append((row["instance_id"], head_set))
-            if row["instance_id"] == "p":
-                return {"correct": head_set == {(1, 1)}}
-            return {"correct": head_set == {(1, 1), (0, 0)}}
-
-        with TemporaryDirectory() as directory, patch.object(run, "answer", side_effect=answer):
-            args = SimpleNamespace(out=Path(directory), alpha=0.01)
-            with patch.object(run, "HEAD_COUNTS", (1, 2, 3)):
-                heads = run.select_heads(args, local, None, variants, profile, validation)
-                self.assertEqual(heads, {0: [0], 1: [1]})
-                self.assertEqual(calls[:4], [("p", {(0, 0)}), ("p", {(0, 1)}),
-                                             ("p", {(1, 0)}), ("p", {(1, 1)})])
-                self.assertEqual(len(calls), 7)
-                path = args.out / "evaluation" / "calibration.json"
-                self.assertEqual(run.read_json(path)["k"], 2)
-                path.unlink()
-                self.assertEqual(run.select_heads(args, local, None, variants, profile, validation), heads)
-                self.assertEqual(len(calls), 7)
+    def test_rejects_duplicate_head_indices(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "heads.json"
+            run.save_json(path, {"0": [1, 1]})
+            with self.assertRaisesRegex(ValueError, "Invalid PASTA head map"):
+                run.load_head_config(path)
 
 
 if __name__ == "__main__":
