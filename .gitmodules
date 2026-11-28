@@ -1,0 +1,9 @@
+[submodule "skilldiff"]
+	path = How-Self-Evolution-Reshapes-Skills
+	url = https://github.com/LitaoGuo/How-Self-Evolution-Reshapes-Skills.git
+[submodule "pasta"]
+	path = experiment/PASTA
+	url = https://github.com/QingruZhang/PASTA.git
+[submodule "sr-agents"]
+	path = experiment/SR-Agents
+	url = https://github.com/oneal2000/SR-Agents.git

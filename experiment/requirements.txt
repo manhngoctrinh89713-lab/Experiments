@@ -1,0 +1,5 @@
+transformers==5.5.0
+accelerate>=1.0,<2
+openai>=1.50,<3
+tree-sitter>=0.22,<1
+tree-sitter-python>=0.21,<1
